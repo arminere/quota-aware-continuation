@@ -40,6 +40,7 @@ VALID_STATUS = {"in_progress", "paused", "hold", "done"}
 PLACEHOLDER = re.compile(r"<(?:FILL|TODO)[^>]*>")
 GATE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "qac_gate.py")
 parse_fields = qac_gate.parse_fields
+read_text = qac_gate.read_text
 
 
 def parse_iso(value):
@@ -64,6 +65,24 @@ def usage_windows(usage):
     return list(usage or []), None
 
 
+def window_kind(label, model):
+    """'5h', 'weekly', or None (not watched). A per-model weekly window such as
+    'Weekly · Fable' only counts when --model names that model: hitting the Fable cap
+    does not stop an Opus run, and pausing for it would wait for the weekly reset for nothing."""
+    low = label.lower()
+    if "5-hour" in low:
+        return "5h"
+    if "weekly" not in low:
+        return None
+    parts = re.split(r"[·:–—]", low, maxsplit=1)  # "weekly · fable" -> scope "fable"
+    scope = parts[1].strip() if len(parts) > 1 else ""
+    if not scope or "all" in scope:
+        return "weekly"
+    if model and any(word and word in model.lower() for word in re.findall(r"[a-z0-9]+", scope)):
+        return "weekly"
+    return None
+
+
 def cmd_decide(a):
     windows, note = [], None
     if a.usage_json:
@@ -76,14 +95,16 @@ def cmd_decide(a):
 
     now = datetime.now(timezone.utc)
     out = {"now": local_iso(now), "threshold": a.threshold, "weekly_threshold": a.weekly_threshold}
-    watched, over = [], []
+    watched, over, ignored = [], [], []
     for w in windows:
         label = str(w.get("label", ""))
-        if "5-hour" in label.lower():
+        kind = window_kind(label, a.model)
+        if kind == "5h":
             limit = a.threshold
-        elif "weekly" in label.lower():
+        elif kind == "weekly":
             limit = a.weekly_threshold
         else:
+            ignored.append(label)
             continue
         if w.get("percentUsed") is None:
             continue
@@ -102,6 +123,8 @@ def cmd_decide(a):
                    reason="forced (test)" if a.force_pause else "usage >= threshold")
     else:
         out.update(action="continue", reason="usage below thresholds")
+    if ignored:
+        out["ignored_windows"] = ignored
     if not a.hide_percent:
         out["usage"] = {str(w.get("label")): w.get("percentUsed") for w in windows}
 
@@ -126,7 +149,7 @@ def cmd_decide(a):
 
 
 def cmd_tick(a):
-    fields = parse_fields(open(a.path, encoding="utf-8").read())
+    fields = parse_fields(read_text(a.path))
     if a.lock_minutes is not None:
         fields["lock_minutes"] = str(a.lock_minutes)
     allow, reason = qac_gate.decide(fields, datetime.now(timezone.utc))
@@ -207,7 +230,7 @@ def validate_text(text):
 
 
 def cmd_validate(a):
-    errors = validate_text(open(a.path, encoding="utf-8").read())
+    errors = validate_text(read_text(a.path))
     for e in errors:
         print("ERROR " + e)
     if not errors:
@@ -276,6 +299,7 @@ def main(argv=None):
     d.add_argument("--resets-at", help="ISO 8601 reset time of the 5-hour window")
     d.add_argument("--weekly-percent", type=float, help="weekly window percent used")
     d.add_argument("--weekly-resets-at", help="ISO 8601 reset time of the weekly window")
+    d.add_argument("--model", help="model this run uses (e.g. claude-opus-5-5); per-model weekly windows count only for it")
     d.add_argument("--threshold", type=float, default=95, help="5-hour pause threshold")
     d.add_argument("--weekly-threshold", type=float, default=95, help="weekly pause threshold")
     d.add_argument("--delay-minutes", type=int, default=5, help="resume this long after the reset")
@@ -311,6 +335,11 @@ def main(argv=None):
     n = sub.add_parser("now")
     n.set_defaults(func=lambda a: print(local_iso(datetime.now(timezone.utc))) or 0)
 
+    for stream in (sys.stdout, sys.stderr):  # labels contain '·'; the Windows console code page may not
+        try:
+            stream.reconfigure(encoding="utf-8")
+        except (AttributeError, ValueError):
+            pass
     a = p.parse_args(argv)
     try:
         return a.func(a)

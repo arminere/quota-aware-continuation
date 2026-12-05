@@ -80,19 +80,22 @@ window. Never shut down the computer. Reply in <language>.
 ## Work loop
 
 At the start of a working run, record it: `status: in_progress`, `run_session:` this
-session's id (desktop: `mcp__ccd_session_mgmt__get_session` with `"self"`), `updated:` now.
-Then, for each remaining step:
+session's id, `updated:` now (desktop: `mcp__ccd_session_mgmt__get_session` with `"self"`
+gives the id and the `model`; remember the model for `decide`). Then, for each remaining step:
 
 1. **Check usage.** Desktop: `mcp__ccd_session_mgmt__get_usage`, save the JSON to a temp
-   file, run `qac.py decide --usage-json <file>` (add `--threshold`, `--weekly-threshold`
-   if the user changed them). It looks at the 5-hour window and the weekly windows.
+   file, run `qac.py decide --usage-json <file> --model <model>` (add `--threshold`,
+   `--weekly-threshold` if the user changed them). It watches the 5-hour window, the
+   all-models weekly window and the per-model weekly window of `--model` only (e.g.
+   `Weekly · Fable` is ignored for an Opus run and listed under `ignored_windows`).
    - `continue` → do the step.
    - `pause` → "Pause procedure" (it also prints `resume_after` and `limited_by`).
    - `unknown` (no usage tool) → keep going; pause only on a rate-limit error.
 2. **Do one step completely.** No half-written files: temp file + rename, or
    `qac.py write <path>` (stdin → atomic replace).
 3. **Update the checkpoint**: step to Done with evidence, new Next action,
-   `updated:` now. A fresh `updated` is the lock that keeps the gate closed for others.
+   `updated:` now. A fresh `updated` is the lock that keeps the gate closed for others;
+   in a step that may run longer than `lock_minutes`, also refresh `updated` midway.
 
 All steps done → "Finish procedure".
 
@@ -110,12 +113,15 @@ All steps done → "Finish procedure".
 If the gate hook is installed, a tick only gets here when there may be work.
 
 1. Run `qac.py tick <checkpoint>`. Anything but `go` → reply in one line and stop.
-2. **Was the last run stopped by the user?** If `status` is `in_progress` (stale) and
-   `run_session` is set, read that session's last messages (desktop:
-   `mcp__ccd_session_mgmt__list_events`, limit 3). If they contain
-   `[Request interrupted by user`, set `status: hold`, `resume_after: none`, log
-   "held: user stopped run <id>", and stop. No marker (crash, power loss, closed app) →
-   resume normally.
+2. **Is the last run still working, or did the user stop it?** If `status` is
+   `in_progress` (stale) and `run_session` is set:
+   - `mcp__ccd_session_mgmt__get_session` on it. `state: working` → it is only in a long
+     step: reply "busy" in one line and stop **without touching the checkpoint** (two runs
+     on the same files would corrupt them).
+   - Otherwise read its last messages (`mcp__ccd_session_mgmt__list_events`, limit 3). If
+     they contain `[Request interrupted by user`, set `status: hold`, `resume_after: none`,
+     log "held: user stopped run <id>", and stop. No marker (crash, power loss, closed app,
+     hit the limit mid-step) → resume normally.
 3. Check usage with `decide`. `pause` → Pause procedure (sets a fresh `resume_after`).
 4. Run the "Verify state with" command. If files and checkpoint disagree, trust the files
    and fix the checkpoint first.
@@ -169,7 +175,18 @@ To **stop** on purpose without pressing Stop, set `status: hold` (same effect).
   the files.
 - **Stop detection depends on the transcript marker** `[Request interrupted by user`. If
   the app changes it, Stop is treated like a crash (the task resumes); use "hold" instead.
-- **Fire time is approximate**: recurring tasks add a deterministic delay of minutes.
+- **Fire time is approximate**: recurring tasks add a deterministic delay of up to ~15 min.
+  Worst-case resume lag after a reset ≈ 5 min delay + heartbeat interval + 15 min. For a
+  shorter lag use `qac.py heartbeat --every 15` (blocked ticks are free; only the cadence of
+  allowed ticks changes).
+- **Reset times come from the app, never hard-code them.** The weekly reset is a fixed
+  weekly moment; the 5-hour window starts at the first message after the previous window
+  ended, so it shifts with when work resumes. `get_usage` gives the exact `resetsAt` for both.
+- **Per-model weekly caps** (`Weekly · <model>`): only the cap of the model the run uses can
+  stop it; always pass `--model` to `decide`.
+- **The gate reads the hook input as UTF-8** (fixed 2026-12-05: on Chinese Windows it used to
+  decode as GBK, so a checkpoint under a Chinese folder name was never found and every
+  heartbeat reached the model). Paths with spaces are fine; quotes/backticks are stripped.
 - **`resetsAt` is UTC (`...Z`).** Let `qac.py` do time math.
 - **Never shut down or sleep the machine automatically.** It kills services, can corrupt
   files being written, and prevents the resume.

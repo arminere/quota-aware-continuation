@@ -22,6 +22,7 @@ you press Stop on a run ─ next heartbeat sees it ─ task held until you say "
 |---|---|
 | 5-hour window ~95% used | Saves the checkpoint and stops; resumes about 5 minutes after the reset (heartbeat every 30 min) |
 | Weekly window ~95% used | Same, until the weekly reset; it does not keep checking the 5-hour window meanwhile |
+| A per-model weekly cap (e.g. `Weekly · Fable`) is used up | Pauses only if the run uses that model; ignored for runs on other models |
 | You press Stop on a run | The task is held. Heartbeats are blocked until you tell any session "continue the xx task" |
 | Power loss, app closed, crash | Not treated as Stop: it resumes on the next heartbeat after the app is back |
 | Task finished | Every later heartbeat is blocked before the model runs. Delete the `qac-<name>` task in Scheduled when you are back |

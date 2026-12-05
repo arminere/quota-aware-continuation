@@ -26,7 +26,27 @@ DEFAULT_LOCK_MINUTES = 20
 
 
 def parse_fields(text):
-    return dict(re.findall(r"^([a-z_]+):[ \t]*(.*?)\s*$", text, re.M))
+    """Fields from the header only (before the first '## ' section); the first occurrence wins,
+    so a 'status:' line quoted in Done / Next action can never override the real one."""
+    header = re.split(r"^##\s", text, maxsplit=1, flags=re.M)[0]
+    fields = {}
+    for k, v in re.findall(r"^([a-z_]+):[ \t]*(.*?)\s*$", header, re.M):
+        fields.setdefault(k, v)
+    return fields
+
+
+def read_text(path):
+    """Checkpoint text; tolerates a BOM and stray non-UTF-8 bytes instead of crashing the hook."""
+    with open(path, "rb") as f:
+        return f.read().decode("utf-8-sig", errors="replace")
+
+
+def checkpoint_path(prompt):
+    """The path after 'Checkpoint:' (rest of the line; spaces allowed; quotes/backticks stripped)."""
+    m = re.search(r"Checkpoint:[ \t]*(.+)", prompt)
+    if not m:
+        return None
+    return m.group(1).strip().strip("`\"'").strip()
 
 
 def parse_time(value):
@@ -61,18 +81,19 @@ def decide(fields, now):
 
 def main():
     try:
-        event = json.load(sys.stdin)
+        # Claude Code sends UTF-8. sys.stdin would decode it with the locale code page
+        # (GBK on Chinese Windows) and mangle non-ASCII paths, so read the raw bytes.
+        event = json.loads(sys.stdin.buffer.read().decode("utf-8-sig", errors="replace"))
     except ValueError:
         return 0
     prompt = event.get("prompt") or ""
     if MARKER not in prompt:
         return 0
-    m = re.search(r"Checkpoint:\s*(\S+)", prompt)
-    if not m or not os.path.isfile(m.group(1)):
+    path = checkpoint_path(prompt)
+    if not path or not os.path.isfile(path):
         return 0  # let the model report the missing checkpoint
-    path = m.group(1)
     now = datetime.now(timezone.utc)
-    allow, reason = decide(parse_fields(open(path, encoding="utf-8").read()), now)
+    allow, reason = decide(parse_fields(read_text(path)), now)
     try:
         with open(os.path.join(os.path.dirname(path), "gate.log"), "a", encoding="utf-8") as f:
             f.write("%s | %s | %s\n" % (now.astimezone().replace(microsecond=0).isoformat(),
@@ -85,4 +106,7 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except Exception:  # never break the user's prompts because of the gate
+        sys.exit(0)

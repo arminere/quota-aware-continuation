@@ -2,6 +2,7 @@
 import io
 import json
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -73,6 +74,17 @@ class DecideTest(unittest.TestCase):
         self.assertEqual(d["action"], "pause")
         self.assertEqual(d["limited_by"], ["Weekly · all models"])
 
+    def test_per_model_weekly_counts_only_for_that_model(self):
+        usage = {"plan": {"status": "ok", "windows": [
+            {"label": "5-hour limit", "percentUsed": 10, "resetsAt": iso_in(60)},
+            {"label": "Weekly · all models", "percentUsed": 10, "resetsAt": iso_in(600)},
+            {"label": "Weekly · Fable", "percentUsed": 99, "resetsAt": iso_in(600)}]}}
+        path = temp_file(self, json.dumps(usage, ensure_ascii=False), ".json")
+        out = self.decide("--usage-json", path, "--model", "claude-opus-5-5")
+        self.assertEqual(out["action"], "continue")
+        self.assertEqual(out["ignored_windows"], ["Weekly · Fable"])
+        self.assertEqual(self.decide("--usage-json", path, "--model", "claude-fable-5-2")["action"], "pause")
+
     def test_unavailable_usage_is_unknown(self):
         path = temp_file(self, json.dumps({"plan": {"status": "not_applicable"}}), ".json")
         self.assertEqual(self.decide("--usage-json", path)["action"], "unknown")
@@ -103,7 +115,9 @@ class GateTest(unittest.TestCase):
     def gate(self, prompt):
         old_in, buf = sys.stdin, io.StringIO()
         try:
-            sys.stdin = io.StringIO(json.dumps({"prompt": prompt}))
+            # Claude Code sends UTF-8 bytes, whatever the Windows code page is.
+            raw = json.dumps({"prompt": prompt}, ensure_ascii=False).encode("utf-8")
+            sys.stdin = io.TextIOWrapper(io.BytesIO(raw), encoding="gbk", errors="replace")
             with redirect_stdout(buf):
                 qac_gate.main()
         finally:
@@ -117,6 +131,20 @@ class GateTest(unittest.TestCase):
         out = self.gate("Continue a long task (%s).\nCheckpoint: %s\n" % (qac_gate.MARKER, path))
         self.assertEqual(json.loads(out)["decision"], "block")
         self.assertEqual(self.gate("hello, Checkpoint: %s" % path), "")
+
+    def test_hook_reads_utf8_paths_with_spaces(self):
+        folder = tempfile.mkdtemp(prefix="中文 目录 ")
+        self.addCleanup(shutil.rmtree, folder, True)
+        path = os.path.join(folder, "CHECKPOINT.md")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("status: done\n")
+        out = self.gate("Continue (%s).\nCheckpoint: `%s`\nReply in 简体中文.\n" % (qac_gate.MARKER, path))
+        self.assertEqual(json.loads(out)["decision"], "block")
+
+    def test_fields_come_from_header_only(self):
+        fields = qac_gate.parse_fields("status: paused\nstatus: done\n\n## Next action\n\nupdated: x\n")
+        self.assertEqual(fields["status"], "paused")
+        self.assertNotIn("updated", fields)
 
     def test_tick_actions(self):
         cases = {"done": "status: done\n", "hold": "status: hold\n",
